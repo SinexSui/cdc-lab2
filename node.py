@@ -1,4 +1,4 @@
-"""One node: chat with a Lamport clock."""
+"""One node: chat with Lamport and vector clocks."""
 import json
 import os
 import queue
@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 PEER_IDS = [p.split(":")[0] for p in PEERS]     # e.g. ["node-b", "node-c"]
+ALL = [NODE_ID] + PEER_IDS
 
 lock = threading.RLock()                        # only one thread at a time touches the data below
 
@@ -57,21 +58,24 @@ def receive(message):
             show(message)
 
 
-# ---------- Part 1: chat ----------
+# ---------- Parts 1, 2: chat ----------
 
 log = []                                        # messages this node shows
 lamport = 0                                     # Part 1: one number
+vector = {node: 0 for node in ALL}              # Part 2: one counter per node
 
 
 def add_to_log(message):
-    log.append({field: message[field] for field in ("text", "from", "lamport")})
+    log.append({field: message[field] for field in ("text", "from", "lamport", "vc")})
 
 
 def say(text):
     global lamport
     with lock:
         lamport += 1                            # sending is an event
-        message = {"kind": "chat", "text": text, "from": NODE_ID, "lamport": lamport}
+        vector[NODE_ID] += 1
+        message = {"kind": "chat", "text": text, "from": NODE_ID, "lamport": lamport,
+                   "vc": dict(vector)}
         add_to_log(message)
         send_all(message)
 
@@ -79,6 +83,9 @@ def say(text):
 def show(message):
     global lamport
     lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
+    for node in ALL:
+        vector[node] = max(vector[node], message["vc"][node])
+    vector[NODE_ID] += 1
     add_to_log(message)
 
 
