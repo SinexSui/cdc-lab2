@@ -1,10 +1,11 @@
-"""One node: chat (Lamport and vector clocks, causal order) and key-value store."""
+"""One node: chat (Lamport and vector clocks, causal order), key-value store, snapshot."""
 import json
 import os
 import queue
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -60,6 +61,10 @@ def receive(message):
             show_waiting()
         elif message["kind"] == "kv":
             add_version(message["key"], message["version"])
+        elif message["kind"] == "money":
+            receive_money(sender, message["amount"])
+        elif message["kind"] == "marker":
+            receive_marker(sender, message["id"])
 
 
 # ---------- Parts 1, 2, 3: chat ----------
@@ -136,6 +141,49 @@ def put(key, value, context):
         send_all({"kind": "kv", "key": key, "version": version})
 
 
+# ---------- Part 6: bank account and Chandy-Lamport snapshot ----------
+
+balance = 1000
+snapshots = {}                                  # id -> {"balance", "in_flight", "open"}
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        if to not in PEER_IDS:
+            return                              # to ourselves: nothing changes
+        balance -= amount                       # the money leaves at once
+        send(PEERS[PEER_IDS.index(to)], {"kind": "money", "amount": amount})
+
+
+def receive_money(sender, amount):
+    global balance
+    balance += amount
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:          # no marker from this node yet: the money was in flight
+            snapshot["in_flight"][sender].append(amount)
+
+
+def record(snapshot_id):
+    """Write down our own balance and send a marker to everybody."""
+    snapshots[snapshot_id] = {"balance": balance, "in_flight": {node: [] for node in PEER_IDS},
+                              "open": set(PEER_IDS)}
+    send_all({"kind": "marker", "id": snapshot_id})
+
+
+def start_snapshot():
+    with lock:
+        snapshot_id = uuid.uuid4().hex
+        record(snapshot_id)
+        return snapshot_id
+
+
+def receive_marker(sender, snapshot_id):
+    if snapshot_id not in snapshots:            # the first marker: record now
+        record(snapshot_id)
+    snapshots[snapshot_id]["open"].discard(sender)      # nothing more is in flight from this node
+
+
 # ---------- HTTP server ----------
 
 def answer_get(path):
@@ -147,6 +195,12 @@ def answer_get(path):
             return {"messages": list(log)}
         if path.startswith("/kv/"):
             return {"versions": store.get(unquote(path[len("/kv/"):]), [])}
+        if path == "/balance":
+            return {"balance": balance}
+        snapshot = snapshots.get(path.removeprefix("/snapshot/"))
+        if snapshot:
+            return {"done": not snapshot["open"], "balance": snapshot["balance"],
+                    "in_flight": {node: list(money) for node, money in snapshot["in_flight"].items()}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -169,13 +223,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.body()
+        answer = {"ok": True}
         if self.path == "/internal":            # from another node
             receive(body)
         elif self.path == "/say":
             say(body["text"])
+        elif self.path == "/transfer":
+            transfer(body["to"], body["amount"])
+        elif self.path == "/snapshot":
+            answer = {"id": start_snapshot()}
         else:
             return self.reply(404, {"error": "not found"})
-        self.reply(200, {"ok": True})
+        self.reply(200, answer)
 
     def do_PUT(self):
         if not self.path.startswith("/kv/"):
