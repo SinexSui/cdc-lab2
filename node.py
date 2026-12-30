@@ -1,10 +1,96 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node: chat with a Lamport clock."""
 import json
 import os
+import queue
+import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+PEER_IDS = [p.split(":")[0] for p in PEERS]     # e.g. ["node-b", "node-c"]
+
+lock = threading.RLock()                        # only one thread at a time touches the data below
+
+
+# ---------- Sending to the other nodes ----------
+# Every peer has its own queue and its own background thread. The thread repeats the
+# first message until the peer confirms it, and only then takes the next one.
+# So messages from one node always arrive in the order they were sent.
+
+outbox = {peer: queue.Queue() for peer in PEERS}
+sent_number = {peer: 0 for peer in PEERS}       # number of the last message put in each queue
+got_number = {node: 0 for node in PEER_IDS}     # number of the last message accepted from each node
+
+
+def send(peer, message):
+    sent_number[peer] += 1
+    outbox[peer].put({**message, "sender": NODE_ID, "number": sent_number[peer]})
+
+
+def send_all(message):
+    for peer in PEERS:
+        send(peer, message)
+
+
+def sender_loop(peer):
+    while True:
+        data = json.dumps(outbox[peer].get()).encode()
+        while True:
+            try:
+                request = urllib.request.Request(f"http://{peer}/internal", data, method="POST")
+                with urllib.request.urlopen(request, timeout=1):
+                    break                       # the peer has it
+            except OSError:
+                time.sleep(0.2)                 # the peer cannot be reached: try again
+
+
+def receive(message):
+    """A message from another node arrived."""
+    with lock:
+        sender = message["sender"]
+        if message["number"] <= got_number[sender]:
+            return                              # a duplicate: we already have it
+        got_number[sender] = message["number"]
+        if message["kind"] == "chat":
+            show(message)
+
+
+# ---------- Part 1: chat ----------
+
+log = []                                        # messages this node shows
+lamport = 0                                     # Part 1: one number
+
+
+def add_to_log(message):
+    log.append({field: message[field] for field in ("text", "from", "lamport")})
+
+
+def say(text):
+    global lamport
+    with lock:
+        lamport += 1                            # sending is an event
+        message = {"kind": "chat", "text": text, "from": NODE_ID, "lamport": lamport}
+        add_to_log(message)
+        send_all(message)
+
+
+def show(message):
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
+    add_to_log(message)
+
+
+# ---------- HTTP server ----------
+
+def answer_get(path):
+    """Answer for a GET request, or None if there is nothing."""
+    with lock:
+        if path == "/health":
+            return {"node": NODE_ID}
+        if path == "/log":
+            return {"messages": list(log)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -20,18 +106,26 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
     def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        answer = answer_get(self.path)
+        if answer is None:
+            return self.reply(404, {"error": "not found"})
+        self.reply(200, answer)
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        body = self.body()
+        if self.path == "/internal":            # from another node
+            receive(body)
+        elif self.path == "/say":
+            say(body["text"])
+        else:
+            return self.reply(404, {"error": "not found"})
+        self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
 
+
+for address in PEERS:
+    threading.Thread(target=sender_loop, args=(address,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
