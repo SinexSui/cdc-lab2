@@ -229,6 +229,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/say":
             say(body["text"])
         elif self.path == "/transfer":
+            if body["amount"] <= 0:             # a negative amount would take the other node's money
+                return self.reply(400, {"error": "amount must be positive"})
             transfer(body["to"], body["amount"])
         elif self.path == "/snapshot":
             answer = {"id": start_snapshot()}
