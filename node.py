@@ -1,4 +1,4 @@
-"""One node: chat (Lamport and vector clocks, causal order)."""
+"""One node: chat (Lamport and vector clocks, causal order) and key-value store."""
 import json
 import os
 import queue
@@ -6,6 +6,7 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
@@ -57,6 +58,8 @@ def receive(message):
         if message["kind"] == "chat":
             waiting.append(message)
             show_waiting()
+        elif message["kind"] == "kv":
+            add_version(message["key"], message["version"])
 
 
 # ---------- Parts 1, 2, 3: chat ----------
@@ -106,6 +109,33 @@ def show_waiting():
                 progress = True
 
 
+# ---------- Part 4: replicated store ----------
+
+store = {}                                      # key -> list of versions {"value": ..., "vc": ...}
+last_counter = {}                               # key -> last counter this node used for the key
+
+
+def covers(x, y):
+    """True if clock x is equal to clock y or after it."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, new):
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return                                  # we already have this version or a later one
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def put(key, value, context):
+    with lock:
+        counter = max(last_counter.get(key, 0), context.get(NODE_ID, 0)) + 1
+        last_counter[key] = counter
+        version = {"value": value, "vc": {**context, NODE_ID: counter}}
+        add_version(key, version)
+        send_all({"kind": "kv", "key": key, "version": version})
+
+
 # ---------- HTTP server ----------
 
 def answer_get(path):
@@ -115,6 +145,8 @@ def answer_get(path):
             return {"node": NODE_ID}
         if path == "/log":
             return {"messages": list(log)}
+        if path.startswith("/kv/"):
+            return {"versions": store.get(unquote(path[len("/kv/"):]), [])}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,6 +175,13 @@ class Handler(BaseHTTPRequestHandler):
             say(body["text"])
         else:
             return self.reply(404, {"error": "not found"})
+        self.reply(200, {"ok": True})
+
+    def do_PUT(self):
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {"error": "not found"})
+        body = self.body()
+        put(unquote(self.path[len("/kv/"):]), body["value"], body.get("context") or {})
         self.reply(200, {"ok": True})
 
     def log_message(self, *args):
