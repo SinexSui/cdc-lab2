@@ -1,4 +1,4 @@
-"""One node: chat with Lamport and vector clocks."""
+"""One node: chat (Lamport and vector clocks, causal order)."""
 import json
 import os
 import queue
@@ -55,18 +55,22 @@ def receive(message):
             return                              # a duplicate: we already have it
         got_number[sender] = message["number"]
         if message["kind"] == "chat":
-            show(message)
+            waiting.append(message)
+            show_waiting()
 
 
-# ---------- Parts 1, 2: chat ----------
+# ---------- Parts 1, 2, 3: chat ----------
 
 log = []                                        # messages this node shows
+waiting = []                                    # messages that arrived too early (Part 3)
 lamport = 0                                     # Part 1: one number
 vector = {node: 0 for node in ALL}              # Part 2: one counter per node
+shown = {node: 0 for node in ALL}               # Part 3: how many messages of each node are in the log
 
 
 def add_to_log(message):
     log.append({field: message[field] for field in ("text", "from", "lamport", "vc")})
+    shown[message["from"]] += 1
 
 
 def say(text):
@@ -75,18 +79,31 @@ def say(text):
         lamport += 1                            # sending is an event
         vector[NODE_ID] += 1
         message = {"kind": "chat", "text": text, "from": NODE_ID, "lamport": lamport,
-                   "vc": dict(vector)}
+                   "vc": dict(vector), "seen": dict(shown)}
         add_to_log(message)
         send_all(message)
 
 
-def show(message):
+def can_show(message):
+    """True if we have every message that the sender had when it wrote this one."""
+    return all(shown[node] >= count for node, count in message["seen"].items())
+
+
+def show_waiting():
+    """Show every waiting message that is ready. One shown message can unlock another one."""
     global lamport
-    lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
-    for node in ALL:
-        vector[node] = max(vector[node], message["vc"][node])
-    vector[NODE_ID] += 1
-    add_to_log(message)
+    progress = True
+    while progress:
+        progress = False
+        for message in list(waiting):
+            if can_show(message):
+                waiting.remove(message)
+                lamport = max(lamport, message["lamport"]) + 1      # receiving is an event
+                for node in ALL:
+                    vector[node] = max(vector[node], message["vc"][node])
+                vector[NODE_ID] += 1
+                add_to_log(message)
+                progress = True
 
 
 # ---------- HTTP server ----------
